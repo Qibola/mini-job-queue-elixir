@@ -35,10 +35,44 @@ Each `MiniJobQueue.Job` carries its worker module, args, state
 recorded errors. Jobs are claimed first-in, first-out, and only an
 executing job can be completed or failed.
 
+### Supervised workers
+
+A worker is any module that implements the `MiniJobQueue.Worker`
+behaviour:
+
+```elixir
+defmodule SendEmail do
+  @behaviour MiniJobQueue.Worker
+
+  @impl true
+  def perform(%{email: email}), do: Mailer.deliver(email)
+end
+```
+
+`MiniJobQueue.Runner` is a GenServer that owns a queue and starts each job
+in its own task with `Task.Supervisor.async_nolink/2`. The application
+starts a default runner, registered as `MiniJobQueue.Runner`, plus the
+`MiniJobQueue.TaskSupervisor` it uses:
+
+```elixir
+alias MiniJobQueue.Runner
+
+{:ok, job} = Runner.enqueue(Runner, SendEmail, %{email: "a@example.com"})
+{:ok, job} = Runner.await(Runner, job.id)   # blocks until it finishes
+job.state
+#=> :completed
+```
+
+Returning `:ok` or `{:ok, value}` completes the job. Returning
+`{:error, reason}` or anything unexpected fails it, and so does a worker
+that raises or exits: the runner monitors each task, so a crash only kills
+that task and is recorded in the job's errors as `{:exit, reason}`. For now
+every job starts as soon as it is enqueued, with no retries.
+
 ## Roadmap
 
 - [x] Scaffold + in-memory queue
-- [ ] Supervised workers
+- [x] Supervised workers
 - [ ] Retries with backoff
 - [ ] Concurrency limits + scheduled jobs
 - [ ] Disk persistence + recovery
