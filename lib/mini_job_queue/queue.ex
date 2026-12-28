@@ -4,8 +4,10 @@ defmodule MiniJobQueue.Queue do
 
   Jobs wait in first-in, first-out order. `claim/1` hands out the oldest
   waiting job and marks it `:executing`; the caller then reports the result
-  with `complete/2` or `fail/3`. Every function returns a new queue, so the
-  queue has no process of its own and is easy to test.
+  with `complete/2` or `fail/3`. A failed job with attempts left becomes
+  `:retryable`, and `release/2` puts it back in line; the queue doesn't track
+  time, so the caller decides when. Every function returns a new queue, so
+  the queue has no process of its own and is easy to test.
 
       iex> alias MiniJobQueue.Queue
       iex> {job, queue} = Queue.new() |> Queue.enqueue(MyWorker, %{n: 1})
@@ -31,10 +33,15 @@ defmodule MiniJobQueue.Queue do
   @spec new() :: t()
   def new, do: %__MODULE__{}
 
-  @doc "Adds a job for `worker` with `args` to the back of the queue."
-  @spec enqueue(t(), module(), term()) :: {Job.t(), t()}
-  def enqueue(%__MODULE__{} = queue, worker, args) when is_atom(worker) do
-    job = %Job{id: queue.next_id, worker: worker, args: args}
+  @doc """
+  Adds a job for `worker` with `args` to the back of the queue.
+
+  See `MiniJobQueue.Job.validate_opts!/1` for the options.
+  """
+  @spec enqueue(t(), module(), term(), keyword()) :: {Job.t(), t()}
+  def enqueue(%__MODULE__{} = queue, worker, args, opts \\ []) when is_atom(worker) do
+    opts = Job.validate_opts!(opts)
+    job = %Job{id: queue.next_id, worker: worker, args: args, max_attempts: opts[:max_attempts]}
 
     queue = %{
       queue
@@ -67,10 +74,33 @@ defmodule MiniJobQueue.Queue do
   @spec complete(t(), pos_integer()) :: {:ok, t()} | {:error, :not_found | :not_executing}
   def complete(queue, id), do: finish(queue, id, fn job -> %{job | state: :completed} end)
 
-  @doc "Marks an executing job `:failed` and records `reason` in its errors."
+  @doc """
+  Records a failed attempt of an executing job, with `reason` in its errors.
+
+  The job becomes `:retryable` if it has attempts left, and `:failed` if not.
+  """
   @spec fail(t(), pos_integer(), term()) :: {:ok, t()} | {:error, :not_found | :not_executing}
   def fail(queue, id, reason) do
-    finish(queue, id, fn job -> %{job | state: :failed, errors: [reason | job.errors]} end)
+    finish(queue, id, fn job ->
+      state = if job.attempt < job.max_attempts, do: :retryable, else: :failed
+      %{job | state: state, errors: [reason | job.errors]}
+    end)
+  end
+
+  @doc "Puts a `:retryable` job at the back of the queue, ready to run again."
+  @spec release(t(), pos_integer()) :: {:ok, t()} | {:error, :not_found | :not_retryable}
+  def release(%__MODULE__{} = queue, id) do
+    case Map.fetch(queue.jobs, id) do
+      {:ok, %Job{state: :retryable} = job} ->
+        jobs = Map.put(queue.jobs, id, %{job | state: :available})
+        {:ok, %{queue | waiting: :queue.in(id, queue.waiting), jobs: jobs}}
+
+      {:ok, _job} ->
+        {:error, :not_retryable}
+
+      :error ->
+        {:error, :not_found}
+    end
   end
 
   @doc "Returns the job with `id`, or `nil`."
@@ -80,7 +110,7 @@ defmodule MiniJobQueue.Queue do
   @doc "Returns how many jobs are in each state."
   @spec counts(t()) :: %{Job.state() => non_neg_integer()}
   def counts(%__MODULE__{} = queue) do
-    base = %{available: 0, executing: 0, completed: 0, failed: 0}
+    base = %{available: 0, executing: 0, retryable: 0, completed: 0, failed: 0}
 
     Enum.reduce(Map.values(queue.jobs), base, fn job, acc ->
       Map.update!(acc, job.state, &(&1 + 1))

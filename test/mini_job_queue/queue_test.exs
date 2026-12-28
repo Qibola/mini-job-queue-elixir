@@ -12,7 +12,14 @@ defmodule MiniJobQueue.QueueTest do
 
   test "a new queue is empty" do
     assert Queue.claim(Queue.new()) == :empty
-    assert Queue.counts(Queue.new()) == %{available: 0, executing: 0, completed: 0, failed: 0}
+
+    assert Queue.counts(Queue.new()) == %{
+             available: 0,
+             executing: 0,
+             retryable: 0,
+             completed: 0,
+             failed: 0
+           }
   end
 
   test "enqueue gives each job a new id and stores it as available" do
@@ -45,7 +52,8 @@ defmodule MiniJobQueue.QueueTest do
   end
 
   test "complete and fail finish an executing job" do
-    queue = enqueue_all(Queue.new(), [:ok, :boom])
+    queue = enqueue_all(Queue.new(), [:ok])
+    {_, queue} = Queue.enqueue(queue, TestWorker, :boom, max_attempts: 1)
     {:ok, ok, queue} = Queue.claim(queue)
     {:ok, boom, queue} = Queue.claim(queue)
 
@@ -54,7 +62,45 @@ defmodule MiniJobQueue.QueueTest do
 
     assert Queue.get(queue, ok.id).state == :completed
     assert %Job{state: :failed, errors: [:exploded]} = Queue.get(queue, boom.id)
-    assert Queue.counts(queue) == %{available: 0, executing: 0, completed: 1, failed: 1}
+
+    assert Queue.counts(queue) == %{
+             available: 0,
+             executing: 0,
+             retryable: 0,
+             completed: 1,
+             failed: 1
+           }
+  end
+
+  test "a failed job with attempts left is retryable, then fails for good" do
+    {%Job{id: id}, queue} = Queue.enqueue(Queue.new(), TestWorker, :a, max_attempts: 2)
+
+    {:ok, _, queue} = Queue.claim(queue)
+    {:ok, queue} = Queue.fail(queue, id, :first)
+    assert Queue.get(queue, id).state == :retryable
+    assert Queue.claim(queue) == :empty
+
+    {:ok, queue} = Queue.release(queue, id)
+    {:ok, %Job{attempt: 2}, queue} = Queue.claim(queue)
+    {:ok, queue} = Queue.fail(queue, id, :second)
+    assert %Job{state: :failed, errors: [:second, :first]} = Queue.get(queue, id)
+  end
+
+  test "a released job goes to the back of the queue" do
+    queue = enqueue_all(Queue.new(), [:a, :b])
+    {:ok, a, queue} = Queue.claim(queue)
+    {:ok, queue} = Queue.fail(queue, a.id, :boom)
+    {:ok, queue} = Queue.release(queue, a.id)
+
+    {:ok, %Job{args: :b}, queue} = Queue.claim(queue)
+    {:ok, %Job{args: :a}, _queue} = Queue.claim(queue)
+  end
+
+  test "only retryable jobs can be released" do
+    {job, queue} = Queue.enqueue(Queue.new(), TestWorker, :a)
+
+    assert Queue.release(queue, job.id) == {:error, :not_retryable}
+    assert Queue.release(queue, 99) == {:error, :not_found}
   end
 
   test "only executing jobs can be finished" do

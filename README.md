@@ -24,15 +24,16 @@ alias MiniJobQueue.Queue
 
 {:ok, job, queue} = Queue.claim(queue)   # oldest waiting job, now :executing
 {:ok, queue} = Queue.complete(queue, job.id)
-# or: {:ok, queue} = Queue.fail(queue, job.id, :timeout)
+# or: {:ok, queue} = Queue.fail(queue, job.id, :timeout)   # now :retryable
+#     {:ok, queue} = Queue.release(queue, job.id)          # back in line
 
 Queue.counts(queue)
-#=> %{available: 0, executing: 0, completed: 1, failed: 0}
+#=> %{available: 0, executing: 0, retryable: 0, completed: 1, failed: 0}
 ```
 
 Each `MiniJobQueue.Job` carries its worker module, args, state
-(`:available`, `:executing`, `:completed`, `:failed`), attempt count and
-recorded errors. Jobs are claimed first-in, first-out, and only an
+(`:available`, `:executing`, `:retryable`, `:completed`, `:failed`),
+attempt count and recorded errors. Jobs are claimed first-in, first-out, and only an
 executing job can be completed or failed.
 
 ### Supervised workers
@@ -64,16 +65,40 @@ job.state
 ```
 
 Returning `:ok` or `{:ok, value}` completes the job. Returning
-`{:error, reason}` or anything unexpected fails it, and so does a worker
-that raises or exits: the runner monitors each task, so a crash only kills
-that task and is recorded in the job's errors as `{:exit, reason}`. For now
-every job starts as soon as it is enqueued, with no retries.
+`{:error, reason}` or anything unexpected fails the attempt, and so does a
+worker that raises or exits: the runner monitors each task, so a crash only
+kills that task and is recorded in the job's errors as `{:exit, reason}`.
+For now every job starts as soon as it is enqueued.
+
+### Retries with backoff
+
+A job runs up to 3 times by default. After a failed attempt it becomes
+`:retryable`, waits, and runs again; when it is out of attempts it is
+`:failed`. Set the limit per job:
+
+```elixir
+Runner.enqueue(Runner, SendEmail, %{email: "a@example.com"}, max_attempts: 5)
+```
+
+`MiniJobQueue.Backoff` picks the wait: 1 s, 2 s, 4 s and so on, capped at
+60 s, then shortened by a random amount of up to half, so jobs that failed
+together don't all retry together. A runner takes its own `:backoff`
+function from attempt number to milliseconds:
+
+```elixir
+Runner.start_link(
+  task_supervisor: MiniJobQueue.TaskSupervisor,
+  backoff: &MiniJobQueue.Backoff.delay(&1, base: 200, max: 5_000)
+)
+```
+
+Because a job can run more than once, workers should be safe to repeat.
 
 ## Roadmap
 
 - [x] Scaffold + in-memory queue
 - [x] Supervised workers
-- [ ] Retries with backoff
+- [x] Retries with backoff
 - [ ] Concurrency limits + scheduled jobs
 - [ ] Disk persistence + recovery
 - [ ] Telemetry + polish

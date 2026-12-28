@@ -8,16 +8,20 @@ defmodule MiniJobQueue.Runner do
   completes or fails the job by its return value, and a `:DOWN` message
   fails it with the crash reason.
 
+  A failed job with attempts left is retried after a backoff. The runner
+  sets a timer with `Process.send_after/3` instead of sleeping, so it keeps
+  serving other jobs in the meantime.
+
       {:ok, job} = Runner.enqueue(runner, MyWorker, %{n: 1})
       {:ok, %Job{state: :completed}} = Runner.await(runner, job.id)
 
-  For now every waiting job starts as soon as it is enqueued. Retries and
-  concurrency limits come in later roadmap steps.
+  For now every waiting job starts as soon as it is enqueued. Concurrency
+  limits come in a later roadmap step.
   """
 
   use GenServer
 
-  alias MiniJobQueue.{Job, Queue}
+  alias MiniJobQueue.{Backoff, Job, Queue}
 
   @doc """
   Starts a runner.
@@ -26,6 +30,8 @@ defmodule MiniJobQueue.Runner do
 
     * `:task_supervisor` (required) - the `Task.Supervisor` that runs jobs
     * `:name` - optional name to register the runner under
+    * `:backoff` - a function from the failed attempt's number to the wait in
+      milliseconds before the next one (default `MiniJobQueue.Backoff.delay/1`)
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
@@ -33,10 +39,15 @@ defmodule MiniJobQueue.Runner do
     GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
   end
 
-  @doc "Enqueues a job for `worker` with `args` and starts it."
-  @spec enqueue(GenServer.server(), module(), term()) :: {:ok, Job.t()}
-  def enqueue(runner, worker, args) when is_atom(worker) do
-    GenServer.call(runner, {:enqueue, worker, args})
+  @doc """
+  Enqueues a job for `worker` with `args` and starts it.
+
+  Pass `max_attempts: n` to set how many times it may run in total. Invalid
+  options raise in the caller, not in the runner.
+  """
+  @spec enqueue(GenServer.server(), module(), term(), keyword()) :: {:ok, Job.t()}
+  def enqueue(runner, worker, args, opts \\ []) when is_atom(worker) do
+    GenServer.call(runner, {:enqueue, worker, args, Job.validate_opts!(opts)})
   end
 
   @doc "Returns the job with `id`, or `nil`."
@@ -50,6 +61,9 @@ defmodule MiniJobQueue.Runner do
   @doc """
   Waits until the job with `id` has completed or failed, and returns it.
 
+  Retries count as part of the wait: a job only fails once it is out of
+  attempts, so allow for the backoff when choosing `timeout`.
+
   Returns `{:error, :not_found}` for an unknown id. Exits if `timeout`
   milliseconds pass first.
   """
@@ -62,6 +76,7 @@ defmodule MiniJobQueue.Runner do
     state = %{
       queue: Queue.new(),
       task_supervisor: Keyword.fetch!(opts, :task_supervisor),
+      backoff: Keyword.get(opts, :backoff, &Backoff.delay/1),
       # task monitor ref => job id
       running: %{},
       # job id => callers waiting in await/3
@@ -72,8 +87,8 @@ defmodule MiniJobQueue.Runner do
   end
 
   @impl true
-  def handle_call({:enqueue, worker, args}, _from, state) do
-    {job, queue} = Queue.enqueue(state.queue, worker, args)
+  def handle_call({:enqueue, worker, args, opts}, _from, state) do
+    {job, queue} = Queue.enqueue(state.queue, worker, args, opts)
     {:reply, {:ok, job}, dispatch(%{state | queue: queue})}
   end
 
@@ -115,6 +130,11 @@ defmodule MiniJobQueue.Runner do
     {:noreply, finish(state, ref, {:error, {:exit, reason}})}
   end
 
+  def handle_info({:retry, id}, state) do
+    {:ok, queue} = Queue.release(state.queue, id)
+    {:noreply, dispatch(%{state | queue: queue})}
+  end
+
   def handle_info(_msg, state), do: {:noreply, state}
 
   # Starts a task for every waiting job.
@@ -142,10 +162,18 @@ defmodule MiniJobQueue.Runner do
         {:error, reason} -> Queue.fail(state.queue, id, reason)
       end
 
-    {callers, waiters} = Map.pop(state.waiters, id, [])
-    job = Queue.get(queue, id)
-    Enum.each(callers, &GenServer.reply(&1, {:ok, job}))
+    settle(Queue.get(queue, id), %{state | queue: queue, running: running})
+  end
 
-    %{state | queue: queue, running: running, waiters: waiters}
+  # Schedules the next attempt, or tells the waiting callers the job is done.
+  defp settle(%Job{state: :retryable} = job, state) do
+    Process.send_after(self(), {:retry, job.id}, state.backoff.(job.attempt))
+    state
+  end
+
+  defp settle(job, state) do
+    {callers, waiters} = Map.pop(state.waiters, job.id, [])
+    Enum.each(callers, &GenServer.reply(&1, {:ok, job}))
+    %{state | waiters: waiters}
   end
 end
