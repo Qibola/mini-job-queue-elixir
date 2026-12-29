@@ -28,13 +28,13 @@ alias MiniJobQueue.Queue
 #     {:ok, queue} = Queue.release(queue, job.id)          # back in line
 
 Queue.counts(queue)
-#=> %{available: 0, executing: 0, retryable: 0, completed: 1, failed: 0}
+#=> %{scheduled: 0, available: 0, executing: 0, retryable: 0, completed: 1, failed: 0}
 ```
 
 Each `MiniJobQueue.Job` carries its worker module, args, state
-(`:available`, `:executing`, `:retryable`, `:completed`, `:failed`),
-attempt count and recorded errors. Jobs are claimed first-in, first-out, and only an
-executing job can be completed or failed.
+(`:scheduled`, `:available`, `:executing`, `:retryable`, `:completed`,
+`:failed`), attempt count and recorded errors. Jobs are claimed first-in,
+first-out, and only an executing job can be completed or failed.
 
 ### Supervised workers
 
@@ -68,7 +68,6 @@ Returning `:ok` or `{:ok, value}` completes the job. Returning
 `{:error, reason}` or anything unexpected fails the attempt, and so does a
 worker that raises or exits: the runner monitors each task, so a crash only
 kills that task and is recorded in the job's errors as `{:exit, reason}`.
-For now every job starts as soon as it is enqueued.
 
 ### Retries with backoff
 
@@ -94,11 +93,36 @@ Runner.start_link(
 
 Because a job can run more than once, workers should be safe to repeat.
 
+### Concurrency limits
+
+A runner starts at most `:limit` jobs at once, 10 by default. The rest wait
+in line, and each finished job makes room for the oldest one waiting:
+
+```elixir
+Runner.start_link(task_supervisor: MiniJobQueue.TaskSupervisor, limit: 2)
+```
+
+### Scheduled jobs
+
+Pass `:schedule_in` to delay a job's first run by some milliseconds (up to
+about 49 days):
+
+```elixir
+{:ok, job} = Runner.enqueue(Runner, SendEmail, %{email: "a@example.com"}, schedule_in: 60_000)
+job.state
+#=> :scheduled
+```
+
+Scheduled jobs, like jobs waiting to retry, don't count towards the limit.
+When the delay has passed the job joins the back of the line, so on a busy
+runner it can start late, but never early. Schedules live in memory for now,
+so they are lost if the runner stops.
+
 ## Roadmap
 
 - [x] Scaffold + in-memory queue
 - [x] Supervised workers
 - [x] Retries with backoff
-- [ ] Concurrency limits + scheduled jobs
+- [x] Concurrency limits + scheduled jobs
 - [ ] Disk persistence + recovery
 - [ ] Telemetry + polish

@@ -147,11 +147,88 @@ defmodule MiniJobQueue.RunnerTest do
     end
 
     test "invalid options raise in the caller", %{runner: runner} do
-      for opts <- [[max_attempts: 0], [max_attempts: "3"], [nope: 1]] do
+      for opts <- [[max_attempts: 0], [max_attempts: "3"], [schedule_in: -1], [nope: 1]] do
         assert_raise ArgumentError, fn -> Runner.enqueue(runner, TestWorker, :ok_value, opts) end
       end
 
       assert Process.alive?(runner)
+    end
+  end
+
+  describe "concurrency limit" do
+    defp start_limited(sup, limit) do
+      opts = [task_supervisor: sup, limit: limit, backoff: fn _ -> 60_000 end]
+      start_supervised!({Runner, opts}, id: :limited)
+    end
+
+    test "jobs over the limit wait, and start as slots free up", %{sup: sup} do
+      runner = start_limited(sup, 2)
+      jobs = for _ <- 1..3, do: elem(Runner.enqueue(runner, TestWorker, {:block, self()}), 1)
+
+      assert_receive {:started, first}
+      assert_receive {:started, second}
+      assert %{executing: 2, available: 1} = Runner.counts(runner)
+
+      send(first, :go)
+      assert_receive {:started, third}
+      assert %{executing: 2, available: 0, completed: 1} = Runner.counts(runner)
+
+      Enum.each([second, third], &send(&1, :go))
+      for job <- jobs, do: assert({:ok, %Job{state: :completed}} = Runner.await(runner, job.id))
+    end
+
+    @tag :capture_log
+    test "failed, crashed and retryable jobs give their slot back", %{sup: sup} do
+      runner = start_limited(sup, 1)
+      {:ok, _} = Runner.enqueue(runner, TestWorker, :error, max_attempts: 1)
+      {:ok, _} = Runner.enqueue(runner, TestWorker, :exit, max_attempts: 1)
+      {:ok, _} = Runner.enqueue(runner, TestWorker, :error, max_attempts: 2)
+      {:ok, last} = Runner.enqueue(runner, TestWorker, :ok_value)
+
+      assert {:ok, %Job{state: :completed}} = Runner.await(runner, last.id)
+      assert %{failed: 2, retryable: 1, completed: 1} = Runner.counts(runner)
+    end
+
+    test "an invalid limit raises", %{sup: sup} do
+      for limit <- [0, "2", nil] do
+        assert_raise ArgumentError, fn ->
+          Runner.start_link(task_supervisor: sup, limit: limit)
+        end
+      end
+    end
+  end
+
+  describe "scheduled jobs" do
+    test "a job runs once its delay has passed", %{runner: runner} do
+      start = System.monotonic_time(:millisecond)
+      {:ok, job} = Runner.enqueue(runner, TestWorker, {:ok, self()}, schedule_in: 30)
+
+      assert job.state == :scheduled
+      assert {:ok, %Job{state: :completed, attempt: 1}} = Runner.await(runner, job.id)
+      assert System.monotonic_time(:millisecond) - start >= 30
+    end
+
+    test "a scheduled job doesn't use a slot", %{sup: sup} do
+      runner = start_limited(sup, 1)
+      {:ok, later} = Runner.enqueue(runner, TestWorker, :ok_value, schedule_in: 60_000)
+      {:ok, now} = Runner.enqueue(runner, TestWorker, :ok_value)
+
+      assert {:ok, %Job{state: :completed}} = Runner.await(runner, now.id)
+      assert Runner.get(runner, later.id).state == :scheduled
+    end
+
+    test "a job that comes due while the runner is full waits for a slot", %{sup: sup} do
+      runner = start_limited(sup, 1)
+      {:ok, _} = Runner.enqueue(runner, TestWorker, {:block, self()})
+      assert_receive {:started, task}
+      {:ok, later} = Runner.enqueue(runner, TestWorker, :ok_value, schedule_in: 60_000)
+
+      # Fire the timer message now rather than waiting for it.
+      send(runner, {:release, later.id})
+      assert Runner.get(runner, later.id).state == :available
+
+      send(task, :go)
+      assert {:ok, %Job{state: :completed}} = Runner.await(runner, later.id)
     end
   end
 

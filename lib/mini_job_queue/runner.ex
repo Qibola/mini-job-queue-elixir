@@ -8,20 +8,25 @@ defmodule MiniJobQueue.Runner do
   completes or fails the job by its return value, and a `:DOWN` message
   fails it with the crash reason.
 
-  A failed job with attempts left is retried after a backoff. The runner
-  sets a timer with `Process.send_after/3` instead of sleeping, so it keeps
-  serving other jobs in the meantime.
+  At most `:limit` jobs run at once. The rest wait in the queue, and each
+  time a job finishes the runner starts the oldest one waiting.
+
+  A failed job with attempts left is retried after a backoff, and a job
+  enqueued with `:schedule_in` starts after that delay. The runner sets a
+  timer with `Process.send_after/3` instead of sleeping, so it keeps serving
+  other jobs in the meantime, and a job on a timer doesn't count towards the
+  limit. When the timer fires the job joins the back of the queue, so on a
+  busy runner it can start later than its delay, but never earlier.
 
       {:ok, job} = Runner.enqueue(runner, MyWorker, %{n: 1})
       {:ok, %Job{state: :completed}} = Runner.await(runner, job.id)
-
-  For now every waiting job starts as soon as it is enqueued. Concurrency
-  limits come in a later roadmap step.
   """
 
   use GenServer
 
   alias MiniJobQueue.{Backoff, Job, Queue}
+
+  @default_limit 10
 
   @doc """
   Starts a runner.
@@ -30,20 +35,32 @@ defmodule MiniJobQueue.Runner do
 
     * `:task_supervisor` (required) - the `Task.Supervisor` that runs jobs
     * `:name` - optional name to register the runner under
+    * `:limit` - how many jobs may run at once (default `#{@default_limit}`)
     * `:backoff` - a function from the failed attempt's number to the wait in
       milliseconds before the next one (default `MiniJobQueue.Backoff.delay/1`)
+
+  Raises `ArgumentError` if `:limit` is not a positive integer.
   """
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(opts) do
     {name, opts} = Keyword.pop(opts, :name)
+    opts = Keyword.put_new(opts, :limit, @default_limit)
+    limit = opts[:limit]
+
+    unless is_integer(limit) and limit > 0 do
+      raise ArgumentError, ":limit must be a positive integer, got: #{inspect(limit)}"
+    end
+
     GenServer.start_link(__MODULE__, opts, if(name, do: [name: name], else: []))
   end
 
   @doc """
-  Enqueues a job for `worker` with `args` and starts it.
+  Enqueues a job for `worker` with `args`. It starts once it is due and the
+  runner has a free slot.
 
-  Pass `max_attempts: n` to set how many times it may run in total. Invalid
-  options raise in the caller, not in the runner.
+  Pass `max_attempts: n` to set how many times it may run in total, and
+  `schedule_in: ms` to delay its first run. Invalid options raise in the
+  caller, not in the runner.
   """
   @spec enqueue(GenServer.server(), module(), term(), keyword()) :: {:ok, Job.t()}
   def enqueue(runner, worker, args, opts \\ []) when is_atom(worker) do
@@ -62,7 +79,8 @@ defmodule MiniJobQueue.Runner do
   Waits until the job with `id` has completed or failed, and returns it.
 
   Retries count as part of the wait: a job only fails once it is out of
-  attempts, so allow for the backoff when choosing `timeout`.
+  attempts. Allow for the backoff, any `:schedule_in` delay and time spent
+  queued behind other jobs when choosing `timeout`.
 
   Returns `{:error, :not_found}` for an unknown id. Exits if `timeout`
   milliseconds pass first.
@@ -76,6 +94,7 @@ defmodule MiniJobQueue.Runner do
     state = %{
       queue: Queue.new(),
       task_supervisor: Keyword.fetch!(opts, :task_supervisor),
+      limit: Keyword.fetch!(opts, :limit),
       backoff: Keyword.get(opts, :backoff, &Backoff.delay/1),
       # task monitor ref => job id
       running: %{},
@@ -89,6 +108,7 @@ defmodule MiniJobQueue.Runner do
   @impl true
   def handle_call({:enqueue, worker, args, opts}, _from, state) do
     {job, queue} = Queue.enqueue(state.queue, worker, args, opts)
+    if job.state == :scheduled, do: release_after(job, opts[:schedule_in])
     {:reply, {:ok, job}, dispatch(%{state | queue: queue})}
   end
 
@@ -130,14 +150,16 @@ defmodule MiniJobQueue.Runner do
     {:noreply, finish(state, ref, {:error, {:exit, reason}})}
   end
 
-  def handle_info({:retry, id}, state) do
+  def handle_info({:release, id}, state) do
     {:ok, queue} = Queue.release(state.queue, id)
     {:noreply, dispatch(%{state | queue: queue})}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
 
-  # Starts a task for every waiting job.
+  # Starts tasks for waiting jobs, oldest first, until the limit is reached.
+  defp dispatch(state) when map_size(state.running) >= state.limit, do: state
+
   defp dispatch(state) do
     case Queue.claim(state.queue) do
       :empty ->
@@ -153,6 +175,7 @@ defmodule MiniJobQueue.Runner do
     end
   end
 
+  # Records the outcome, then gives the freed slot to the next waiting job.
   defp finish(state, ref, outcome) do
     {id, running} = Map.pop!(state.running, ref)
 
@@ -162,12 +185,14 @@ defmodule MiniJobQueue.Runner do
         {:error, reason} -> Queue.fail(state.queue, id, reason)
       end
 
-    settle(Queue.get(queue, id), %{state | queue: queue, running: running})
+    Queue.get(queue, id)
+    |> settle(%{state | queue: queue, running: running})
+    |> dispatch()
   end
 
   # Schedules the next attempt, or tells the waiting callers the job is done.
   defp settle(%Job{state: :retryable} = job, state) do
-    Process.send_after(self(), {:retry, job.id}, state.backoff.(job.attempt))
+    release_after(job, state.backoff.(job.attempt))
     state
   end
 
@@ -176,4 +201,6 @@ defmodule MiniJobQueue.Runner do
     Enum.each(callers, &GenServer.reply(&1, {:ok, job}))
     %{state | waiters: waiters}
   end
+
+  defp release_after(job, ms), do: Process.send_after(self(), {:release, job.id}, ms)
 end

@@ -5,6 +5,8 @@ defmodule MiniJobQueue do
   `MiniJobQueue.Queue` is a pure in-memory queue of `MiniJobQueue.Job`
   structs. `MiniJobQueue.Runner` owns a queue and runs each job in a
   supervised task, using a module that implements `MiniJobQueue.Worker`.
-  Failed jobs are retried after a wait set by `MiniJobQueue.Backoff`.
+  Failed jobs are retried after a wait set by `MiniJobQueue.Backoff`. A
+  runner limits how many jobs run at once, and jobs can be scheduled to start
+  after a delay.
   """
 end

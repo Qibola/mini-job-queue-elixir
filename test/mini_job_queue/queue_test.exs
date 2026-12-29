@@ -14,6 +14,7 @@ defmodule MiniJobQueue.QueueTest do
     assert Queue.claim(Queue.new()) == :empty
 
     assert Queue.counts(Queue.new()) == %{
+             scheduled: 0,
              available: 0,
              executing: 0,
              retryable: 0,
@@ -64,6 +65,7 @@ defmodule MiniJobQueue.QueueTest do
     assert %Job{state: :failed, errors: [:exploded]} = Queue.get(queue, boom.id)
 
     assert Queue.counts(queue) == %{
+             scheduled: 0,
              available: 0,
              executing: 0,
              retryable: 0,
@@ -96,10 +98,23 @@ defmodule MiniJobQueue.QueueTest do
     {:ok, %Job{args: :a}, _queue} = Queue.claim(queue)
   end
 
-  test "only retryable jobs can be released" do
+  test "a scheduled job can't be claimed until it is released" do
+    {later, queue} = Queue.enqueue(Queue.new(), TestWorker, :later, schedule_in: 1_000)
+    {_, queue} = Queue.enqueue(queue, TestWorker, :now, schedule_in: 0)
+
+    assert later.state == :scheduled
+    assert %{scheduled: 1, available: 1} = Queue.counts(queue)
+    {:ok, %Job{args: :now}, queue} = Queue.claim(queue)
+    assert Queue.claim(queue) == :empty
+
+    {:ok, queue} = Queue.release(queue, later.id)
+    assert {:ok, %Job{args: :later, attempt: 1}, _queue} = Queue.claim(queue)
+  end
+
+  test "only scheduled and retryable jobs can be released" do
     {job, queue} = Queue.enqueue(Queue.new(), TestWorker, :a)
 
-    assert Queue.release(queue, job.id) == {:error, :not_retryable}
+    assert Queue.release(queue, job.id) == {:error, :not_releasable}
     assert Queue.release(queue, 99) == {:error, :not_found}
   end
 
