@@ -116,6 +116,15 @@ defmodule MiniJobQueue.Queue do
   @spec get(t(), pos_integer()) :: Job.t() | nil
   def get(%__MODULE__{} = queue, id), do: Map.get(queue.jobs, id)
 
+  @doc "Returns the jobs in `state`, oldest first."
+  @spec list(t(), Job.state()) :: [Job.t()]
+  def list(%__MODULE__{} = queue, state) do
+    queue.jobs
+    |> Map.values()
+    |> Enum.filter(&(&1.state == state))
+    |> Enum.sort_by(& &1.id)
+  end
+
   @doc "Returns how many jobs are in each state."
   @spec counts(t()) :: %{Job.state() => non_neg_integer()}
   def counts(%__MODULE__{} = queue) do

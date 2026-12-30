@@ -115,8 +115,36 @@ job.state
 
 Scheduled jobs, like jobs waiting to retry, don't count towards the limit.
 When the delay has passed the job joins the back of the line, so on a busy
-runner it can start late, but never early. Schedules live in memory for now,
-so they are lost if the runner stops.
+runner it can start late, but never early.
+
+### Disk persistence and recovery
+
+Give a runner a `:path` and its jobs survive a restart or a crash:
+
+```elixir
+Runner.start_link(task_supervisor: MiniJobQueue.TaskSupervisor, path: "data/queue.bin")
+```
+
+For the default runner, set `config :mini_job_queue, path: "data/queue.bin"`.
+
+The runner saves the queue on every change, before `enqueue` returns and before
+a job's task starts. When it starts again it loads the file and:
+
+- waiting jobs run in their old order
+- scheduled and retryable jobs keep their due time, and run right away if it
+  passed while the runner was down
+- jobs that were running are marked with an `:interrupted` error, which counts
+  as a failed attempt. They are retried if they have attempts left, so a job
+  with `max_attempts: 1` fails instead
+
+Things to know:
+
+- Args should be plain data. A pid or reference saved to disk is useless after
+  the VM restarts.
+- Each runner needs its own file.
+- A runner won't start on a file it can't read, and won't overwrite it.
+- Every save rewrites the whole file, finished jobs included, so this suits
+  small queues. Writes aren't synced, so a power cut can lose the latest ones.
 
 ## Roadmap
 
@@ -124,5 +152,5 @@ so they are lost if the runner stops.
 - [x] Supervised workers
 - [x] Retries with backoff
 - [x] Concurrency limits + scheduled jobs
-- [ ] Disk persistence + recovery
+- [x] Disk persistence + recovery
 - [ ] Telemetry + polish

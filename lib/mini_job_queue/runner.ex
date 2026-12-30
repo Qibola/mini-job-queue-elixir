@@ -18,15 +18,26 @@ defmodule MiniJobQueue.Runner do
   limit. When the timer fires the job joins the back of the queue, so on a
   busy runner it can start later than its delay, but never earlier.
 
+  With a `:path`, the runner saves its queue to that file on every change and
+  loads it again when it starts (see `MiniJobQueue.Store`). A change is saved
+  before a caller hears about it and before a claimed job's task starts. Jobs
+  that were executing when the runner stopped may or may not have finished,
+  so that attempt counts as failed with the reason `:interrupted`, and they
+  are retried if they have attempts left. If a save fails the runner crashes,
+  rather than accept jobs it can't keep.
+
       {:ok, job} = Runner.enqueue(runner, MyWorker, %{n: 1})
       {:ok, %Job{state: :completed}} = Runner.await(runner, job.id)
   """
 
   use GenServer
 
-  alias MiniJobQueue.{Backoff, Job, Queue}
+  alias MiniJobQueue.{Backoff, Job, Queue, Store}
 
   @default_limit 10
+
+  # The longest timer Process.send_after/3 accepts.
+  @max_timer 4_294_967_295
 
   @doc """
   Starts a runner.
@@ -38,6 +49,9 @@ defmodule MiniJobQueue.Runner do
     * `:limit` - how many jobs may run at once (default `#{@default_limit}`)
     * `:backoff` - a function from the failed attempt's number to the wait in
       milliseconds before the next one (default `MiniJobQueue.Backoff.delay/1`)
+    * `:path` - a file to keep the queue in, used by this runner only (default
+      `nil`, which keeps it in memory). Returns `{:error, {:load_failed, path,
+      reason}}` if the file exists but can't be loaded
 
   Raises `ArgumentError` if `:limit` is not a positive integer.
   """
@@ -91,25 +105,55 @@ defmodule MiniJobQueue.Runner do
 
   @impl true
   def init(opts) do
-    state = %{
-      queue: Queue.new(),
-      task_supervisor: Keyword.fetch!(opts, :task_supervisor),
-      limit: Keyword.fetch!(opts, :limit),
-      backoff: Keyword.get(opts, :backoff, &Backoff.delay/1),
-      # task monitor ref => job id
-      running: %{},
-      # job id => callers waiting in await/3
-      waiters: %{}
-    }
+    path = opts[:path]
 
-    {:ok, state}
+    case if(path, do: Store.load(path), else: {:ok, Queue.new(), %{}}) do
+      {:ok, queue, due} ->
+        state = %{
+          queue: queue,
+          path: path,
+          task_supervisor: Keyword.fetch!(opts, :task_supervisor),
+          limit: Keyword.fetch!(opts, :limit),
+          backoff: Keyword.get(opts, :backoff, &Backoff.delay/1),
+          # scheduled or retryable job id => system time it is due, in ms
+          due: due,
+          # task monitor ref => job id
+          running: %{},
+          # job id => callers waiting in await/3
+          waiters: %{}
+        }
+
+        {:ok, state, {:continue, :recover}}
+
+      {:error, reason} ->
+        {:stop, {:load_failed, path, reason}}
+    end
+  end
+
+  # Picks up a loaded queue: restarts its timers, then fails the attempts that
+  # were cut off. An empty queue has nothing to recover.
+  @impl true
+  def handle_continue(:recover, state) do
+    now = System.system_time(:millisecond)
+    Enum.each(state.due, fn {id, due_at} -> start_timer(id, due_at - now) end)
+
+    state =
+      state.queue
+      |> Queue.list(:executing)
+      |> Enum.reduce(state, &record(&2, &1.id, {:error, :interrupted}))
+
+    {:noreply, dispatch(state)}
   end
 
   @impl true
   def handle_call({:enqueue, worker, args, opts}, _from, state) do
     {job, queue} = Queue.enqueue(state.queue, worker, args, opts)
-    if job.state == :scheduled, do: release_after(job, opts[:schedule_in])
-    {:reply, {:ok, job}, dispatch(%{state | queue: queue})}
+    state = %{state | queue: queue}
+
+    state =
+      if job.state == :scheduled, do: release_after(state, job, opts[:schedule_in]), else: state
+
+    {:reply, {:ok, job}, dispatch(state)}
   end
 
   def handle_call({:get, id}, _from, state), do: {:reply, Queue.get(state.queue, id), state}
@@ -152,55 +196,91 @@ defmodule MiniJobQueue.Runner do
 
   def handle_info({:release, id}, state) do
     {:ok, queue} = Queue.release(state.queue, id)
-    {:noreply, dispatch(%{state | queue: queue})}
+    {:noreply, dispatch(%{state | queue: queue, due: Map.delete(state.due, id)})}
   end
 
   def handle_info(_msg, state), do: {:noreply, state}
 
-  # Starts tasks for waiting jobs, oldest first, until the limit is reached.
-  defp dispatch(state) when map_size(state.running) >= state.limit, do: state
-
+  # Claims waiting jobs up to the limit, saves the queue, then starts their
+  # tasks. Saving first means a job that takes the VM down with it has already
+  # used up an attempt, so it can't crash every restart forever.
   defp dispatch(state) do
-    case Queue.claim(state.queue) do
-      :empty ->
-        state
+    {jobs, queue} = claim(state.queue, state.limit - map_size(state.running), [])
+    state = %{state | queue: queue}
+    save(state)
+    Enum.reduce(jobs, state, &start_task/2)
+  end
 
-      {:ok, job, queue} ->
-        task =
-          Task.Supervisor.async_nolink(state.task_supervisor, fn ->
-            job.worker.perform(job.args)
-          end)
+  # Claims up to `slots` jobs, oldest first.
+  defp claim(queue, slots, jobs) when slots <= 0, do: {Enum.reverse(jobs), queue}
 
-        dispatch(%{state | queue: queue, running: Map.put(state.running, task.ref, job.id)})
+  defp claim(queue, slots, jobs) do
+    case Queue.claim(queue) do
+      :empty -> {Enum.reverse(jobs), queue}
+      {:ok, job, queue} -> claim(queue, slots - 1, [job | jobs])
     end
   end
 
-  # Records the outcome, then gives the freed slot to the next waiting job.
+  defp save(%{path: nil}), do: :ok
+  defp save(state), do: :ok = Store.save(state.path, state.queue, state.due)
+
+  defp start_task(job, state) do
+    task =
+      Task.Supervisor.async_nolink(state.task_supervisor, fn ->
+        job.worker.perform(job.args)
+      end)
+
+    %{state | running: Map.put(state.running, task.ref, job.id)}
+  end
+
+  # Records the outcome, gives the freed slot to the next waiting job, then
+  # answers any callers waiting for this one.
   defp finish(state, ref, outcome) do
     {id, running} = Map.pop!(state.running, ref)
 
-    {:ok, queue} =
-      case outcome do
-        :ok -> Queue.complete(state.queue, id)
-        {:error, reason} -> Queue.fail(state.queue, id, reason)
-      end
-
-    Queue.get(queue, id)
-    |> settle(%{state | queue: queue, running: running})
+    %{state | running: running}
+    |> record(id, outcome)
     |> dispatch()
+    |> notify(id)
   end
 
-  # Schedules the next attempt, or tells the waiting callers the job is done.
-  defp settle(%Job{state: :retryable} = job, state) do
-    release_after(job, state.backoff.(job.attempt))
-    state
+  # Updates the job, and starts the timer for its next attempt if it has one.
+  defp record(state, id, :ok) do
+    {:ok, queue} = Queue.complete(state.queue, id)
+    %{state | queue: queue}
   end
 
-  defp settle(job, state) do
-    {callers, waiters} = Map.pop(state.waiters, job.id, [])
-    Enum.each(callers, &GenServer.reply(&1, {:ok, job}))
-    %{state | waiters: waiters}
+  defp record(state, id, {:error, reason}) do
+    {:ok, queue} = Queue.fail(state.queue, id, reason)
+    state = %{state | queue: queue}
+
+    case Queue.get(queue, id) do
+      %Job{state: :retryable} = job -> release_after(state, job, state.backoff.(job.attempt))
+      _failed -> state
+    end
   end
 
-  defp release_after(job, ms), do: Process.send_after(self(), {:release, job.id}, ms)
+  # Tells the waiting callers if the job is done for good.
+  defp notify(state, id) do
+    case Queue.get(state.queue, id) do
+      %Job{state: done} = job when done in [:completed, :failed] ->
+        {callers, waiters} = Map.pop(state.waiters, id, [])
+        Enum.each(callers, &GenServer.reply(&1, {:ok, job}))
+        %{state | waiters: waiters}
+
+      _pending ->
+        state
+    end
+  end
+
+  defp release_after(state, job, ms) do
+    start_timer(job.id, ms)
+    %{state | due: Map.put(state.due, job.id, System.system_time(:millisecond) + ms)}
+  end
+
+  # Clamped because a loaded due time can be in the past, or far in the future
+  # if the system clock was moved back.
+  defp start_timer(id, ms) do
+    Process.send_after(self(), {:release, id}, ms |> max(0) |> min(@max_timer))
+  end
 end

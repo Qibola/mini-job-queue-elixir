@@ -7,6 +7,7 @@ defmodule MiniJobQueue do
   supervised task, using a module that implements `MiniJobQueue.Worker`.
   Failed jobs are retried after a wait set by `MiniJobQueue.Backoff`. A
   runner limits how many jobs run at once, and jobs can be scheduled to start
-  after a delay.
+  after a delay. `MiniJobQueue.Store` keeps a runner's queue on disk, so its
+  jobs survive a restart.
   """
 end
